@@ -1,15 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 import oracledb
 
 from .config import ProfileConfig
+from .database import DatabaseProxyError, QueryResult, ReadOnlyDatabaseBackend
 from .jdbc import parse_oracle_jdbc
 from .keychain import OracleCredentials
 from .sanitizer import sanitize_error, serialize_cell, should_mask_column
 from .validator import SQLValidationError, validate_oracle_identifier, validate_readonly_sql
+
+OracleProxyError = DatabaseProxyError
+ReadOnlyOracleBackend = ReadOnlyDatabaseBackend
 
 ORACLE_SYSTEM_SCHEMAS = frozenset(
     {
@@ -52,54 +55,10 @@ ORACLE_SYSTEM_SCHEMAS = frozenset(
 )
 
 
-@dataclass(frozen=True)
-class QueryResult:
-    columns: list[str]
-    rows: list[dict[str, Any]]
-    row_count: int
-    truncated: bool
-    masked_columns: list[str]
-
-
-class ReadOnlyOracleBackend(Protocol):
-    def ping(self) -> bool: ...
-    def list_schemas(self, *, include_system: bool = False) -> list[str]: ...
-    def list_tables(
-        self,
-        *,
-        schema: str | None = None,
-        name_pattern: str | None = None,
-        include_views: bool = True,
-        limit: int = 200,
-    ) -> list[dict[str, Any]]: ...
-    def describe_table(
-        self,
-        *,
-        table_name: str,
-        schema: str | None = None,
-    ) -> dict[str, Any]: ...
-    def sample_rows(
-        self,
-        *,
-        table_name: str,
-        schema: str | None = None,
-        limit: int = 20,
-    ) -> QueryResult: ...
-    def query_readonly(
-        self,
-        sql: str,
-        *,
-        max_rows: int | None = None,
-    ) -> QueryResult: ...
-    def close(self) -> None: ...
-
-
-class OracleProxyError(RuntimeError):
-    """Sanitized Oracle execution error safe to return to the model."""
-
-
 class OracleReadOnlyPool:
     """Thin-mode Oracle read-only pool enforcing SET TRANSACTION READ ONLY."""
+
+    dialect = "oracle"
 
     def __init__(self, creds: OracleCredentials, cfg: ProfileConfig) -> None:
         self._cfg = cfg

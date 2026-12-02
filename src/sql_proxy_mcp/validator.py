@@ -42,26 +42,25 @@ _FORBIDDEN_EXPS = tuple(
 )
 _ALLOWED_ROOT_EXPS = (exp.Select, exp.Union, exp.Intersect, exp.Except, exp.Subquery)
 _ORACLE_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,127}$")
-_ORACLE_TOKENIZER = Tokenizer()
+_POSTGRES_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,62}$")
+_TOKENIZER = Tokenizer()
 
 
 def validate_readonly_sql(
     sql: str,
     *,
     allowed_schemas: Sequence[str] = (),
+    dialect: str = "oracle",
 ) -> str:
-    """Validate that `sql` is a single, pure read-only Oracle SELECT query.
-
-    Returns the cleaned SQL string (trailing semicolon removed for `oracledb`).
-    Raises `SQLValidationError` on any violation or parse failure (fail-closed).
-    """
+    """Validate one read-only SELECT statement and return it without a trailing semicolon."""
+    if dialect not in ("oracle", "postgres"):
+        raise ValueError("dialect must be 'oracle' or 'postgres'")
     raw = sql.strip()
     if not raw:
         raise SQLValidationError("SQL must not be empty")
 
-    # Reject multiple statements at the token level (ignore a single trailing ';').
     try:
-        tokens = _ORACLE_TOKENIZER.tokenize(raw)
+        tokens = _TOKENIZER.tokenize(raw)
     except Exception as exc:
         raise SQLValidationError(f"Unable to tokenize SQL: {exc}") from exc
 
@@ -76,7 +75,7 @@ def validate_readonly_sql(
             raise SQLValidationError("SQL must not be empty")
 
     try:
-        parsed = sqlglot.parse(raw, read="oracle")
+        parsed = sqlglot.parse(raw, read=dialect)
     except ParseError as exc:
         raise SQLValidationError(f"SQL parse error (rejected fail-closed): {exc}") from exc
 
@@ -97,14 +96,20 @@ def validate_readonly_sql(
             )
 
     if allowed_schemas:
-        allowed_upper = {s.upper() for s in allowed_schemas}
+        normalized_allowed = {
+            s.upper() if dialect == "oracle" else s.lower() for s in allowed_schemas
+        }
         for table in root.find_all(exp.Table):
-            if table.db:
-                schema_name = table.db.upper()
-                if schema_name not in allowed_upper:
-                    raise SQLValidationError(
-                        f"Access to schema {schema_name!r} is not permitted by allowed_schemas policy"
-                    )
+            db_identifier = table.args.get("db")
+            if not db_identifier:
+                continue
+            schema_name = table.db
+            if not db_identifier.quoted:
+                schema_name = schema_name.upper() if dialect == "oracle" else schema_name.lower()
+            if schema_name not in normalized_allowed:
+                raise SQLValidationError(
+                    f"Access to schema {schema_name!r} is not permitted by allowed_schemas policy"
+                )
 
     return raw
 
@@ -117,3 +122,14 @@ def validate_oracle_identifier(name: str, *, label: str = "identifier") -> str:
             f"Invalid Oracle {label} {name!r}: must match ^[A-Za-z][A-Za-z0-9_$#]{{0,127}}$"
         )
     return cleaned.upper()
+
+
+def validate_postgres_identifier(name: str, *, label: str = "identifier") -> str:
+    """Validate an unquoted PostgreSQL identifier (schema/table name)."""
+    cleaned = name.strip()
+    if not _POSTGRES_IDENT_RE.match(cleaned):
+        raise SQLValidationError(
+            f"Invalid PostgreSQL {label} {name!r}: must match "
+            "^[A-Za-z_][A-Za-z0-9_$]{0,62}$"
+        )
+    return cleaned.lower()

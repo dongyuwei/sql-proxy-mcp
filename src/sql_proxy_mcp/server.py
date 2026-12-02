@@ -14,7 +14,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .audit import AuditLogger
 from .config import ProfileConfig, verify_bearer_token
-from .oracle_pool import OracleProxyError, ReadOnlyOracleBackend
+from .database import DatabaseProxyError, ReadOnlyDatabaseBackend
 from .validator import SQLValidationError
 
 _READONLY_ANNOTATIONS = ToolAnnotations(
@@ -26,23 +26,24 @@ _READONLY_ANNOTATIONS = ToolAnnotations(
 
 
 def create_mcp_server(
-    backend: ReadOnlyOracleBackend,
+    backend: ReadOnlyDatabaseBackend,
     cfg: ProfileConfig,
     audit: AuditLogger,
 ) -> MCPServer:
+    database_label = "PostgreSQL" if getattr(backend, "dialect", "oracle") == "postgres" else "Oracle"
     mcp = MCPServer(
         name="sql-proxy-mcp",
-        title="Oracle Read-Only SQL Proxy",
+        title=f"{database_label} Read-Only SQL Proxy",
         instructions=(
-            "Read-only Oracle database analytics proxy. Only SELECT / WITH SELECT queries "
-            "are permitted; all writes and DDL are blocked at both AST and Oracle transaction "
+            f"Read-only {database_label} database analytics proxy. Only SELECT / WITH SELECT queries "
+            "are permitted; writes and DDL are blocked at both AST and database transaction "
             "layers. Credentials are isolated in macOS Keychain and never exposed."
         ),
     )
 
     @mcp.tool(
         name="list_schemas",
-        description="List accessible Oracle database schemas (excludes Oracle internal schemas by default).",
+        description="List accessible database schemas (excludes internal schemas by default).",
         annotations=_READONLY_ANNOTATIONS,
     )
     async def list_schemas(include_system: bool = False) -> dict[str, Any]:
@@ -58,7 +59,7 @@ def create_mcp_server(
                 row_count=len(schemas),
             )
             return {"schemas": schemas, "count": len(schemas)}
-        except (SQLValidationError, OracleProxyError) as exc:
+        except (SQLValidationError, DatabaseProxyError) as exc:
             audit.record(
                 tool="list_schemas",
                 status="error",
@@ -70,7 +71,7 @@ def create_mcp_server(
     @mcp.tool(
         name="list_tables",
         description=(
-            "List Oracle tables and views with estimated row counts and comments. "
+            "List tables and views with estimated row counts and comments. "
             "Use name_pattern with SQL LIKE wildcards (e.g. '%ORDER%') to filter."
         ),
         annotations=_READONLY_ANNOTATIONS,
@@ -99,7 +100,7 @@ def create_mcp_server(
                 extra={"schema": schema, "name_pattern": name_pattern},
             )
             return {"tables": tables, "count": len(tables)}
-        except (SQLValidationError, OracleProxyError) as exc:
+        except (SQLValidationError, DatabaseProxyError) as exc:
             audit.record(
                 tool="list_tables",
                 status="error",
@@ -111,7 +112,7 @@ def create_mcp_server(
 
     @mcp.tool(
         name="describe_table",
-        description="Describe an Oracle table or view: columns, data types, nullability, comments, primary/unique constraints, and indexes.",
+        description="Describe a table or view: columns, data types, nullability, comments, primary/unique constraints, and indexes.",
         annotations=_READONLY_ANNOTATIONS,
     )
     async def describe_table(
@@ -131,7 +132,7 @@ def create_mcp_server(
                 extra={"schema": schema, "table_name": table_name},
             )
             return info
-        except (SQLValidationError, OracleProxyError) as exc:
+        except (SQLValidationError, DatabaseProxyError) as exc:
             audit.record(
                 tool="describe_table",
                 status="error",
@@ -143,7 +144,7 @@ def create_mcp_server(
 
     @mcp.tool(
         name="sample_rows",
-        description="Safely fetch a small sample of rows from an Oracle table or view (default 20 rows).",
+        description="Safely fetch a small sample of rows from a table or view (default 20 rows).",
         annotations=_READONLY_ANNOTATIONS,
     )
     async def sample_rows(
@@ -175,7 +176,7 @@ def create_mcp_server(
                 "truncated": res.truncated,
                 "masked_columns": res.masked_columns,
             }
-        except (SQLValidationError, OracleProxyError) as exc:
+        except (SQLValidationError, DatabaseProxyError) as exc:
             audit.record(
                 tool="sample_rows",
                 status="error",
@@ -188,7 +189,7 @@ def create_mcp_server(
     @mcp.tool(
         name="query_readonly",
         description=(
-            f"Execute a single read-only Oracle SELECT (or WITH ... SELECT) query. "
+            f"Execute a single read-only SELECT (or WITH ... SELECT) query. "
             f"Runs inside SET TRANSACTION READ ONLY with a {cfg.query_timeout_ms}ms timeout "
             f"and returns at most {cfg.hard_max_rows} rows (default {cfg.default_max_rows})."
         ),
@@ -218,7 +219,7 @@ def create_mcp_server(
                 "truncated": res.truncated,
                 "masked_columns": res.masked_columns,
             }
-        except (SQLValidationError, OracleProxyError) as exc:
+        except (SQLValidationError, DatabaseProxyError) as exc:
             audit.record(
                 tool="query_readonly",
                 status="error",
@@ -299,7 +300,7 @@ class LocalProxyASGIWrapper:
 
 
 def build_asgi_app(
-    backend: ReadOnlyOracleBackend,
+    backend: ReadOnlyDatabaseBackend,
     cfg: ProfileConfig,
     audit: AuditLogger,
     *,

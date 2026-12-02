@@ -74,3 +74,55 @@ def test_validate_oracle_identifier():
         validate_oracle_identifier("orders; DROP TABLE x")
     with pytest.raises(SQLValidationError):
         validate_oracle_identifier("123BAD")
+
+
+from sql_proxy_mcp.validator import validate_postgres_identifier
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, payload FROM app.events WHERE created_at > now() - interval '1 day'",
+        "WITH recent AS (SELECT id FROM app.events ORDER BY id DESC LIMIT 10) SELECT * FROM recent",
+        "SELECT a FROM app.t1 UNION ALL SELECT b FROM app.t2",
+    ],
+)
+def test_valid_postgres_readonly_queries(sql: str):
+    cleaned = validate_readonly_sql(sql, dialect="postgres", allowed_schemas=["app"])
+    assert not cleaned.endswith(";")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE app.t SET a = 1",
+        "WITH changed AS (DELETE FROM app.t RETURNING *) SELECT * FROM changed",
+        "SELECT * INTO TEMP copied FROM app.t",
+        "SELECT * FROM app.t FOR SHARE",
+        "CALL app.refresh_data()",
+        "COPY app.t TO '/tmp/t.csv'",
+        "SELECT 1; SELECT 2",
+    ],
+)
+def test_blocked_postgres_queries(sql: str):
+    with pytest.raises(SQLValidationError):
+        validate_readonly_sql(sql, dialect="postgres")
+
+
+def test_postgres_allowed_schemas_are_case_aware_for_quoted_identifiers():
+    assert validate_readonly_sql(
+        "SELECT * FROM APP.ORDERS", dialect="postgres", allowed_schemas=["app"]
+    )
+    with pytest.raises(SQLValidationError):
+        validate_readonly_sql(
+            'SELECT * FROM "APP".ORDERS', dialect="postgres", allowed_schemas=["app"]
+        )
+
+
+def test_validate_postgres_identifier():
+    assert validate_postgres_identifier("Orders_2026") == "orders_2026"
+    assert validate_postgres_identifier("_private") == "_private"
+    with pytest.raises(SQLValidationError):
+        validate_postgres_identifier("orders; DROP TABLE x")
+    with pytest.raises(SQLValidationError):
+        validate_postgres_identifier("123bad")

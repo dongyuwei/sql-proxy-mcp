@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 import oracledb
 
@@ -16,6 +16,18 @@ class ParsedOracleTarget:
 
     def __repr__(self) -> str:
         return "ParsedOracleTarget(<redacted>)"
+
+
+@dataclass(frozen=True)
+class ParsedPostgresTarget:
+    dsn: str
+    database: str
+    sensitive_tokens: tuple[str, ...]
+    embedded_username: str | None = None
+    embedded_password: str | None = None
+
+    def __repr__(self) -> str:
+        return "ParsedPostgresTarget(<redacted>)"
 
 
 _JDBC_PREFIX_RE = re.compile(
@@ -121,6 +133,74 @@ def parse_oracle_jdbc(jdbc_url: str) -> ParsedOracleTarget:
         "Unsupported Oracle JDBC URL format. Expected one of: "
         "jdbc:oracle:thin:@//host:1521/service, jdbc:oracle:thin:@host:1521:SID, "
         "or jdbc:oracle:thin:@(DESCRIPTION=...)."
+    )
+
+
+def detect_database(jdbc_url: str) -> str:
+    raw = jdbc_url.strip().lower()
+    if raw.startswith("jdbc:oracle:"):
+        return "oracle"
+    if raw.startswith("jdbc:postgresql:"):
+        return "postgres"
+    raise ValueError("JDBC URL must start with jdbc:oracle: or jdbc:postgresql:")
+
+
+def parse_postgres_jdbc(jdbc_url: str) -> ParsedPostgresTarget:
+    raw = jdbc_url.strip()
+    match = re.match(r"^jdbc:postgresql:(.*)$", raw, re.IGNORECASE | re.DOTALL)
+    if not match:
+        raise ValueError("PostgreSQL JDBC URL must start with jdbc:postgresql:")
+
+    target = match.group(1).strip()
+    if not target:
+        raise ValueError("PostgreSQL JDBC URL must include a database name")
+    uri = "postgresql:" + target if target.startswith("//") else "postgresql:///" + target
+
+    try:
+        parts = urlsplit(uri)
+        embedded_user = unquote(parts.username) if parts.username else None
+        embedded_pass = unquote(parts.password) if parts.password is not None else None
+        host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid PostgreSQL JDBC URL: {exc}") from None
+
+    database = unquote(parts.path.lstrip("/"))
+    if not database or "/" in database:
+        raise ValueError("PostgreSQL JDBC URL must include exactly one database name")
+
+    query_items = parse_qsl(parts.query, keep_blank_values=True)
+    connection_items: list[tuple[str, str]] = []
+    for key, value in query_items:
+        lowered = key.lower()
+        if lowered == "user":
+            if not embedded_user:
+                embedded_user = value
+        elif lowered == "password":
+            if embedded_pass is None:
+                embedded_pass = value
+        else:
+            connection_items.append((key, value))
+
+    host_port = parts.netloc.rsplit("@", 1)[-1]
+    query = urlencode(connection_items)
+    dsn = f"postgresql://{host_port}{parts.path}" + (f"?{query}" if query else "")
+    sensitive = [raw, target, database]
+    if host:
+        sensitive.append(host)
+    if port:
+        sensitive.append(str(port))
+    if embedded_user:
+        sensitive.append(embedded_user)
+    if embedded_pass:
+        sensitive.append(embedded_pass)
+
+    return ParsedPostgresTarget(
+        dsn=dsn,
+        database=database,
+        sensitive_tokens=_dedup_tokens(sensitive),
+        embedded_username=embedded_user,
+        embedded_password=embedded_pass,
     )
 
 

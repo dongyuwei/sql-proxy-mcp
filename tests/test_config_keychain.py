@@ -82,3 +82,19 @@ def test_save_credentials_uses_stdin_and_empty_trust_acl():
     assert "TopSecret!" not in add_kwargs["input"]
     assert '-T ""' in add_kwargs["input"]
     assert "-X " in add_kwargs["input"]
+
+
+def test_postgres_profile_roundtrip_preserves_schema_case(tmp_path, monkeypatch):
+    monkeypatch.setenv("SQL_PROXY_MCP_CONFIG_DIR", str(tmp_path))
+    cfg = ProfileConfig(
+        profile="analytics",
+        database="postgres",
+        default_schema="reporting",
+        allowed_schemas=["reporting", "app_read"],
+    )
+    save_profile_config(cfg)
+
+    loaded = load_profile_config("analytics")
+    assert loaded.database == "postgres"
+    assert loaded.default_schema == "reporting"
+    assert loaded.allowed_schemas == ["reporting", "app_read"]

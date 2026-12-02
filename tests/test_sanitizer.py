@@ -50,3 +50,20 @@ def test_mask_and_serialize_cells():
             return "hello-lob"
 
     assert serialize_cell(FakeLob()) == "hello-lob"
+
+
+def test_sanitize_error_scrubs_postgres_urls_and_password():
+    err = (
+        "connection to postgresql://ro:MySecret@db.internal:5432/appdb failed; "
+        "jdbc:postgresql://ro:MySecret@db.internal:5432/appdb"
+    )
+    cleaned = sanitize_error(
+        err,
+        sensitive_tokens=("db.internal", "5432", "appdb", "ro"),
+        always_redact=("MySecret",),
+    )
+    assert "MySecret" not in cleaned
+    assert "db.internal" not in cleaned
+    assert "appdb" not in cleaned
+    assert "postgresql://[REDACTED]" in cleaned
+    assert "jdbc:postgresql:[REDACTED]" in cleaned

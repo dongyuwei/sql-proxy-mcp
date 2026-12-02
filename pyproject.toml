@@ -1,11 +1,12 @@
 [project]
 name = "sql-proxy-mcp"
 version = "0.1.0"
-description = "Read-only Oracle MCP server (HTTP/SSE) with macOS Keychain credential isolation"
+description = "Read-only Oracle/PostgreSQL MCP server (HTTP/SSE) with macOS Keychain credential isolation"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.9.0",
     "oracledb>=3.0.0",
+    "psycopg[binary,pool]>=3.2,<4",
     "sqlglot>=26.0.0",
     "starlette>=0.40.0",
     "uvicorn>=0.32.0",

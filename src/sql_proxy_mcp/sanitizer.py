@@ -12,7 +12,8 @@ _TNS_SECRET_RE = re.compile(
     r"(\(\s*(?:HOST|PORT|SERVICE_NAME|SID)\s*=\s*)([^)\s]+)(\s*\))",
     re.IGNORECASE,
 )
-_JDBC_URL_RE = re.compile(r"jdbc:oracle:[^\s\"']+", re.IGNORECASE)
+_JDBC_URL_RE = re.compile(r"jdbc:(oracle|postgresql):[^\s\"']+", re.IGNORECASE)
+_POSTGRES_URL_RE = re.compile(r"postgres(?:ql)?://[^\s\"']+", re.IGNORECASE)
 
 
 def sanitize_error(
@@ -33,7 +34,8 @@ def sanitize_error(
             text = re.sub(rf"\b{re.escape(token)}\b", "[REDACTED]", text)
         else:
             text = text.replace(token, "[REDACTED]")
-    text = _JDBC_URL_RE.sub("jdbc:oracle:[REDACTED]", text)
+    text = _JDBC_URL_RE.sub(lambda m: f"jdbc:{m.group(1)}:[REDACTED]", text)
+    text = _POSTGRES_URL_RE.sub("postgresql://[REDACTED]", text)
     text = _TNS_SECRET_RE.sub(r"\1[REDACTED]\3", text)
     text = _IP_PORT_RE.sub("[REDACTED_ADDR]", text)
     return text

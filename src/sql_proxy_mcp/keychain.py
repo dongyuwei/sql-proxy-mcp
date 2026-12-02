@@ -18,14 +18,17 @@ class KeychainError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class OracleCredentials:
+class DatabaseCredentials:
     profile: str
     jdbc_url: str
     username: str
     password: str
 
     def __repr__(self) -> str:
-        return f"OracleCredentials(profile={self.profile!r}, redacted=True)"
+        return f"DatabaseCredentials(profile={self.profile!r}, redacted=True)"
+
+
+OracleCredentials = DatabaseCredentials
 
 
 def validate_profile_name(profile: str) -> str:
@@ -48,7 +51,7 @@ def encode_credentials_payload(jdbc_url: str, username: str, password: str) -> s
     return _PAYLOAD_PREFIX + base64.b64encode(blob).decode("ascii")
 
 
-def decode_credentials_payload(profile: str, raw: str) -> OracleCredentials:
+def decode_credentials_payload(profile: str, raw: str) -> DatabaseCredentials:
     text = raw.strip()
     if text.startswith(_PAYLOAD_PREFIX):
         try:
@@ -76,7 +79,7 @@ def decode_credentials_payload(profile: str, raw: str) -> OracleCredentials:
     if not jdbc_url or not username or not password:
         raise KeychainError("Keychain credential bundle is missing jdbc_url, username, or password")
 
-    return OracleCredentials(
+    return DatabaseCredentials(
         profile=profile,
         jdbc_url=jdbc_url,
         username=username,
@@ -93,7 +96,7 @@ def save_credentials(
     service: str = KEYCHAIN_SERVICE,
     trusted_app: str | None = None,
 ) -> None:
-    """Save Oracle credentials to macOS Keychain via `security -i` stdin.
+    """Save database credentials to macOS Keychain via `security -i` stdin.
 
     Secrets never appear in process argv, environment variables, or disk files.
     By default (`trusted_app=None`), passes `-T ""` so NO application (including
@@ -111,7 +114,7 @@ def save_credentials(
     trust_flag = f'-T "{trusted_app}"' if trusted_app else '-T ""'
     stdin_cmd = (
         f'add-generic-password -s "{service}" -a "{profile}" '
-        f'-l "{label}" -D "Oracle Read-Only Credentials" '
+        f'-l "{label}" -D "Read-Only Database Credentials" '
         f"-X {payload_hex} {trust_flag}\n"
     )
 
@@ -127,7 +130,7 @@ def save_credentials(
         raise KeychainError(f"Failed to save credentials to macOS Keychain: {err}")
 
 
-def load_credentials(profile: str, *, service: str = KEYCHAIN_SERVICE) -> OracleCredentials:
+def load_credentials(profile: str, *, service: str = KEYCHAIN_SERVICE) -> DatabaseCredentials:
     """Load Oracle credentials from macOS Keychain directly into memory."""
     _ensure_macos()
     validate_profile_name(profile)

@@ -12,6 +12,7 @@ from typing import Literal
 from .keychain import validate_profile_name
 
 TransportType = Literal["streamable-http", "sse"]
+DatabaseType = Literal["oracle", "postgres"]
 
 DEFAULT_MASK_COLUMNS: list[str] = [
     "password",
@@ -49,12 +50,13 @@ def default_audit_log_path() -> str:
 class ProfileConfig:
     """Non-secret profile configuration stored on disk.
 
-    Oracle JDBC URL, username, and password are NEVER stored here; they live
+    Database JDBC URL, username, and password are NEVER stored here; they live
     exclusively in macOS Keychain. For MCP client auth, only the SHA-256 hash
     of the bearer token is persisted.
     """
 
     profile: str = "default"
+    database: DatabaseType = "oracle"
     host: str = "127.0.0.1"
     port: int = 8787
     transport: TransportType = "streamable-http"
@@ -72,6 +74,8 @@ class ProfileConfig:
 
     def validate(self) -> None:
         validate_profile_name(self.profile)
+        if self.database not in ("oracle", "postgres"):
+            raise ValueError("database must be 'oracle' or 'postgres'")
         if self.host not in LOOPBACK_HOSTS:
             raise ValueError(
                 f"Refusing to bind to non-loopback host {self.host!r}; "
@@ -87,6 +91,8 @@ class ProfileConfig:
             raise ValueError("query_timeout_ms must be between 500 and 300000")
         if self.max_cell_chars < 64:
             raise ValueError("max_cell_chars must be >= 64")
+        if self.pool_min < 0 or self.pool_max < 1 or self.pool_min > self.pool_max:
+            raise ValueError("pool_min must be >= 0 and pool_max must be >= pool_min and >= 1")
 
 
 def profile_config_path(profile: str) -> Path:
@@ -117,13 +123,18 @@ def load_profile_config(profile: str) -> ProfileConfig:
         return cfg
 
     raw = json.loads(path.read_text(encoding="utf-8"))
+    database = raw.get("database", "oracle")
+    allowed_schemas = [s for s in raw.get("allowed_schemas", []) if s]
+    if database == "oracle":
+        allowed_schemas = [s.upper() for s in allowed_schemas]
     cfg = ProfileConfig(
         profile=raw.get("profile", profile),
+        database=database,
         host=raw.get("host", "127.0.0.1"),
         port=int(raw.get("port", 8787)),
         transport=raw.get("transport", "streamable-http"),
         default_schema=raw.get("default_schema"),
-        allowed_schemas=[s.upper() for s in raw.get("allowed_schemas", []) if s],
+        allowed_schemas=allowed_schemas,
         default_max_rows=int(raw.get("default_max_rows", 200)),
         hard_max_rows=int(raw.get("hard_max_rows", 1000)),
         query_timeout_ms=int(raw.get("query_timeout_ms", 15000)),

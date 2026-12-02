@@ -16,7 +16,8 @@ from .config import (
     load_profile_config,
     save_profile_config,
 )
-from .jdbc import parse_oracle_jdbc
+from .database import DatabaseProxyError
+from .jdbc import detect_database, parse_oracle_jdbc, parse_postgres_jdbc
 from .keychain import (
     KeychainError,
     delete_credentials,
@@ -25,7 +26,7 @@ from .keychain import (
     save_credentials,
     validate_profile_name,
 )
-from .oracle_pool import OracleProxyError, OracleReadOnlyPool
+from .oracle_pool import OracleReadOnlyPool
 from .server import build_asgi_app
 
 
@@ -35,7 +36,9 @@ def _format_zcode_snippet(
 ) -> str:
     endpoint = "/sse" if cfg.transport == "sse" else "/mcp"
     mcp_type = "sse" if cfg.transport == "sse" else "http"
-    server_name = f"oracle-{cfg.profile}" if cfg.profile != "default" else "oracle-readonly"
+    server_name = (
+        f"{cfg.database}-{cfg.profile}" if cfg.profile != "default" else f"{cfg.database}-readonly"
+    )
     entry: dict[str, object] = {
         "type": mcp_type,
         "url": f"http://{cfg.host}:{cfg.port}{endpoint}",
@@ -46,6 +49,14 @@ def _format_zcode_snippet(
     return json.dumps({"mcp": {"servers": {server_name: entry}}}, indent=2)
 
 
+def _create_pool(creds, cfg: ProfileConfig):
+    if cfg.database == "postgres":
+        from .postgres_pool import PostgresReadOnlyPool
+
+        return PostgresReadOnlyPool(creds, cfg)
+    return OracleReadOnlyPool(creds, cfg)
+
+
 def _cmd_setup(args: argparse.Namespace) -> int:
     profile = validate_profile_name(args.profile)
     cfg = load_profile_config(profile)
@@ -53,40 +64,45 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         cfg.port = args.port
     if args.transport is not None:
         cfg.transport = args.transport
-    if args.default_schema is not None:
-        cfg.default_schema = args.default_schema.strip().upper() or None
-    if args.allowed_schemas is not None:
-        cfg.allowed_schemas = [
-            s.strip().upper() for s in args.allowed_schemas.split(",") if s.strip()
-        ]
     if args.max_rows is not None:
         cfg.default_max_rows = args.max_rows
     if args.timeout_ms is not None:
         cfg.query_timeout_ms = args.timeout_ms
 
-    print(f"Configuring Oracle read-only MCP profile: {profile}")
+    print(f"Configuring read-only database MCP profile: {profile}")
     print("Credentials will be stored ONLY in macOS Keychain (with strict -T \"\" ACL).")
     print()
 
-    jdbc_url = getpass.getpass("Oracle JDBC URL (hidden input): ").strip()
+    jdbc_url = getpass.getpass("Oracle/PostgreSQL JDBC URL (hidden input): ").strip()
     if not jdbc_url:
         print("Error: JDBC URL cannot be empty.", file=sys.stderr)
         return 1
 
     try:
-        parsed = parse_oracle_jdbc(jdbc_url)
+        database = detect_database(jdbc_url)
+        parsed = parse_postgres_jdbc(jdbc_url) if database == "postgres" else parse_oracle_jdbc(jdbc_url)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    username = input("Oracle Username: ").strip()
+    cfg.database = database
+    normalize = str.upper if database == "oracle" else str.lower
+    if args.default_schema is not None:
+        cfg.default_schema = normalize(args.default_schema.strip()) or None
+    if args.allowed_schemas is not None:
+        cfg.allowed_schemas = [
+            normalize(s.strip()) for s in args.allowed_schemas.split(",") if s.strip()
+        ]
+    database_label = "PostgreSQL" if database == "postgres" else "Oracle"
+
+    username = input(f"{database_label} Username: ").strip()
     if not username and parsed.embedded_username:
         username = parsed.embedded_username
     if not username:
         print("Error: Username cannot be empty.", file=sys.stderr)
         return 1
 
-    password = getpass.getpass("Oracle Password (hidden input): ")
+    password = getpass.getpass(f"{database_label} Password (hidden input): ")
     if not password and parsed.embedded_password:
         password = parsed.embedded_password
     if not password:
@@ -108,7 +124,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
     cfg_path = save_profile_config(cfg)
     print()
-    print(f"Saved Oracle credentials to macOS Keychain (service='sql-proxy-mcp', account='{profile}').")
+    print(f"Saved {database_label} credentials to macOS Keychain (service='sql-proxy-mcp', account='{profile}').")
     print(f"Saved non-secret profile settings to {cfg_path}.")
     print()
     print("Next steps:")
@@ -126,19 +142,19 @@ def _cmd_test(args: argparse.Namespace) -> int:
     print(f"Loading credentials for profile {profile!r} from macOS Keychain...")
     try:
         creds = load_credentials(profile)
-        pool = OracleReadOnlyPool(creds, cfg)
-    except (KeychainError, OracleProxyError, ValueError) as exc:
+        pool = _create_pool(creds, cfg)
+    except (KeychainError, DatabaseProxyError, ValueError) as exc:
         print(f"Connection failed: {exc}", file=sys.stderr)
         return 1
 
     try:
         ok = pool.ping()
         if ok:
-            print(f"OK: Read-only Oracle connection verified (profile={profile!r}).")
+            print(f"OK: Read-only {cfg.database} connection verified (profile={profile!r}).")
             return 0
         print("Connection check returned unexpected result.", file=sys.stderr)
         return 1
-    except OracleProxyError as exc:
+    except DatabaseProxyError as exc:
         print(f"Query failed: {exc}", file=sys.stderr)
         return 1
     finally:
@@ -159,10 +175,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print(f"Loading credentials for profile {profile!r} from macOS Keychain...")
     try:
         creds = load_credentials(profile)
-        pool = OracleReadOnlyPool(creds, cfg)
+        pool = _create_pool(creds, cfg)
         if not args.skip_ping:
             pool.ping()
-    except (KeychainError, OracleProxyError, ValueError) as exc:
+    except (KeychainError, DatabaseProxyError, ValueError) as exc:
         print(f"Startup failed: {exc}", file=sys.stderr)
         return 1
 
@@ -228,15 +244,15 @@ def _cmd_zcode_config(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sql-proxy-mcp",
-        description="Persistent local HTTP/SSE read-only Oracle MCP server with macOS Keychain isolation.",
+        description="Persistent local HTTP/SSE read-only Oracle/PostgreSQL MCP server with macOS Keychain isolation.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_setup = sub.add_parser("setup", help="Store Oracle credentials in macOS Keychain and initialize profile.")
+    p_setup = sub.add_parser("setup", help="Store database credentials in macOS Keychain and initialize profile.")
     p_setup.add_argument("--profile", default="default", help="Profile name (default: default)")
     p_setup.add_argument("--port", type=int, default=None, help="Local listen port (default: 8787)")
     p_setup.add_argument("--transport", choices=("streamable-http", "sse"), default=None)
-    p_setup.add_argument("--default-schema", default=None, help="Default Oracle schema (CURRENT_SCHEMA)")
+    p_setup.add_argument("--default-schema", default=None, help="Default schema (Oracle CURRENT_SCHEMA / PostgreSQL search_path)")
     p_setup.add_argument("--allowed-schemas", default=None, help="Comma-separated schema allowlist")
     p_setup.add_argument("--max-rows", type=int, default=None, help="Default max rows returned (default: 200)")
     p_setup.add_argument("--timeout-ms", type=int, default=None, help="Query timeout in ms (default: 15000)")
@@ -249,11 +265,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=None, help="Local listen port")
     p_serve.add_argument("--transport", choices=("streamable-http", "sse"), default=None)
     p_serve.add_argument("--no-auth", action="store_true", help="Temporarily bypass Bearer token check")
-    p_serve.add_argument("--skip-ping", action="store_true", help="Skip startup SELECT 1 FROM DUAL check")
+    p_serve.add_argument("--skip-ping", action="store_true", help="Skip startup database connectivity check")
     p_serve.add_argument("--log-level", default="warning", choices=("debug", "info", "warning", "error"))
     p_serve.set_defaults(func=_cmd_serve)
 
-    p_test = sub.add_parser("test", help="Verify Keychain credentials and read-only Oracle connectivity.")
+    p_test = sub.add_parser("test", help="Verify Keychain credentials and read-only database connectivity.")
     p_test.add_argument("--profile", default="default", help="Profile name (default: default)")
     p_test.set_defaults(func=_cmd_test)
 
