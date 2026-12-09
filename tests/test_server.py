@@ -197,6 +197,31 @@ def test_http_mcp_auth_and_tools_end_to_end(live_mcp_server):
     )
     assert rebind.status_code == 421
 
+    # 3b. Editor-scheme Origin is allowed (Cursor sends it from its utility process)
+    for origin in ("vscode-file://vscode-app", "http://127.0.0.1:1234"):
+        ok = httpx.post(
+            mcp_url,
+            json=init_body,
+            headers={
+                "Accept": accept,
+                "Authorization": f"Bearer {token}",
+                "Origin": origin,
+            },
+        )
+        assert ok.status_code == 200, origin
+
+    # 3c. A remote web origin is still rejected
+    cross = httpx.post(
+        mcp_url,
+        json=init_body,
+        headers={
+            "Accept": accept,
+            "Authorization": f"Bearer {token}",
+            "Origin": "https://evil.example.com",
+        },
+    )
+    assert cross.status_code == 403
+
     # 4. Authorized MCP initialize + tools/list + tools/call
     auth_headers = {"Accept": accept, "Authorization": f"Bearer {token}"}
     init_resp = httpx.post(mcp_url, json=init_body, headers=auth_headers)
@@ -325,3 +350,70 @@ def test_oracle_pool_enforces_readonly_tx_and_rollback():
     assert res.truncated is True
     assert res.masked_columns == ["SECRET_TOKEN"]
     assert res.rows[0]["SECRET_TOKEN"] == "***REDACTED***"
+
+
+def test_oracle_pool_retries_once_on_dead_connection():
+    """A pooled session that died while idle (e.g. DPY-1001 after a VPN drop) is
+    discarded and the acquire is retried on a fresh connection."""
+    dropped = {"count": 0}
+    acquires = {"count": 0}
+
+    class FakeCursor:
+        def __init__(self, conn):
+            self.description = [("ID",)]
+            self.arraysize = 100
+            self._conn = conn
+
+        def execute(self, sql, binds=None):
+            if self._conn.dead:
+                raise RuntimeError("DPY-1001: not connected to database")
+
+        def fetchmany(self, n):
+            return [(7,)]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class FakeConn:
+        def __init__(self, dead):
+            self.dead = dead
+            self.call_timeout = 0
+
+        def cursor(self):
+            return FakeCursor(self)
+
+        def rollback(self):
+            pass
+
+    class FakePool:
+        def acquire(self):
+            acquires["count"] += 1
+            return FakeConn(dead=acquires["count"] == 1)
+
+        def drop(self, conn):
+            dropped["count"] += 1
+
+        def release(self, conn):
+            pass
+
+        def close(self, force=False):
+            pass
+
+    creds = OracleCredentials(
+        profile="mock",
+        jdbc_url="jdbc:oracle:thin:@//secret.host.local:1521/PROD",
+        username="ro_user",
+        password="UltraSecretPassword!",
+    )
+    cfg = ProfileConfig(profile="mock", default_max_rows=5, hard_max_rows=10)
+
+    with patch("sql_proxy_mcp.oracle_pool.oracledb.create_pool", return_value=FakePool()):
+        pool = OracleReadOnlyPool(creds, cfg)
+        res = pool.query_readonly("SELECT id FROM demo;", max_rows=5)
+
+    assert acquires["count"] == 2
+    assert dropped["count"] == 1
+    assert res.row_count == 1

@@ -310,7 +310,14 @@ def build_asgi_app(
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
-        allowed_origins=["http://127.0.0.1:*", "http://localhost:*"],
+        # Editor MCP clients may send an Origin from their own scheme. The SDK only
+        # supports "host:*" wildcards, so editor schemes are listed exactly; a remote
+        # web page cannot forge these non-HTTP schemes.
+        allowed_origins=[
+            "http://127.0.0.1:*",
+            "http://localhost:*",
+            "vscode-file://vscode-app",
+        ],
     )
     if cfg.transport == "sse":
         inner_app = mcp.sse_app(

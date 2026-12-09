@@ -189,7 +189,9 @@ read-only tools: `list_schemas`, `list_tables`, `describe_table`, `sample_rows`,
   agent cannot silently exfiltrate credentials. Do **not** click "Always Allow" for
   `security` or `python3` on these items.
 - **Loopback only** — the server refuses to bind to non-loopback hosts.
-- **Transport protection** — DNS-rebinding Host/Origin checks; loopback origins only.
+- **Transport protection** — DNS-rebinding Host/Origin checks; loopback origins plus the
+  `vscode-file://vscode-app` scheme that editor MCP clients send. Non-HTTP schemes cannot be
+  forged by a remote web page, so this stays closed to cross-site requests.
 - **Bearer auth** — random 256-bit token; only its SHA-256 hash is persisted. Rotate with
   `uv run sql-proxy-mcp rotate-token --profile prod`.
 - **Read-only, defense in depth** — sqlglot AST validation (single SELECT, no DML/DDL/

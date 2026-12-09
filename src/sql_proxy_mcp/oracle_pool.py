@@ -117,22 +117,51 @@ class OracleReadOnlyPool:
             )
         return resolved
 
-    def _acquire_readonly(self):
-        conn = self._pool.acquire()
-        conn.call_timeout = self._cfg.query_timeout_ms
+    # Codes Oracle drivers return when the pooled connection/session is already gone.
+    _DEAD_CONN_MARKERS = (
+        "DPY-1001",  # not connected to database
+        "DPY-4011",  # connection was closed
+        "ORA-03113",  # end-of-file on communication channel
+        "ORA-03114",  # not connected to ORACLE
+        "ORA-03135",  # connection lost
+        "ORA-12537",  # connection closed
+        "ORA-12541",  # no listener
+        "ORA-12170",  # connect timeout
+    )
+
+    @classmethod
+    def _is_dead_connection(cls, exc: BaseException) -> bool:
+        text = str(exc)
+        return any(marker in text for marker in cls._DEAD_CONN_MARKERS)
+
+    def _discard(self, conn: Any) -> None:
         try:
-            with conn.cursor() as cur:
-                if self._default_schema:
-                    cur.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{self._default_schema}"')
-                cur.execute("SET TRANSACTION READ ONLY")
-            return conn
+            self._pool.drop(conn)
         except Exception:
             try:
-                conn.rollback()
+                self._pool.release(conn)
             except Exception:
                 pass
-            self._pool.release(conn)
-            raise
+
+    def _acquire_readonly(self, attempts: int = 2):
+        # A pooled session can die while idle (VPN drop, DB-side kill); retry once on a
+        # fresh connection instead of surfacing DPY-1001 to the caller.
+        for attempt in range(attempts):
+            conn = None
+            try:
+                conn = self._pool.acquire()
+                conn.call_timeout = self._cfg.query_timeout_ms
+                with conn.cursor() as cur:
+                    if self._default_schema:
+                        cur.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{self._default_schema}"')
+                    cur.execute("SET TRANSACTION READ ONLY")
+                return conn
+            except Exception as exc:
+                if conn is not None:
+                    self._discard(conn)
+                if attempt + 1 < attempts and self._is_dead_connection(exc):
+                    continue
+                raise
 
     def _release_readonly(self, conn: Any) -> None:
         try:
