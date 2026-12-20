@@ -44,7 +44,7 @@ class PostgresReadOnlyPool:
                 min_size=cfg.pool_min,
                 max_size=cfg.pool_max,
                 timeout=10,
-                open=True,
+                open=False,
                 check=ConnectionPool.check_connection,
                 kwargs={
                     "user": username,
@@ -58,7 +58,6 @@ class PostgresReadOnlyPool:
                     ),
                 },
             )
-            self._pool.wait(timeout=10)
         except Exception as exc:
             raise DatabaseProxyError(self._clean_err(exc)) from None
 
@@ -103,6 +102,11 @@ class PostgresReadOnlyPool:
             clauses.append(f"{alias} IN ({', '.join(placeholders)})")
 
     def _acquire_readonly(self):
+        # The pool opens lazily here rather than in __init__: the server must be
+        # able to start (and stay up) while the database is unreachable. open()
+        # is idempotent in psycopg_pool and fills min_size in the background;
+        # getconn waits up to its timeout for the first working connection.
+        self._pool.open(wait=False)
         conn = self._pool.getconn(timeout=10)
         try:
             conn.rollback()
@@ -417,6 +421,6 @@ class PostgresReadOnlyPool:
 
     def close(self) -> None:
         try:
-            self._pool.close()
+            self._pool.close()  # no-op if the pool was never opened
         except Exception:
             pass

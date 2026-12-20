@@ -176,13 +176,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     try:
         creds = load_credentials(profile)
         pool = _create_pool(creds, cfg)
-        if not args.skip_ping:
-            pool.ping()
     except (KeychainError, DatabaseProxyError, ValueError) as exc:
         print(f"Startup failed: {exc}", file=sys.stderr)
         return 1
 
-    # Drop local reference to raw credential wrapper once pool is initialized.
+    # Drop the local reference to the raw credential wrapper; the pool keeps
+    # only what it needs to open connections lazily.
     del creds
 
     audit = AuditLogger(cfg.audit_log_path, profile=cfg.profile)
@@ -195,6 +194,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print(f"  transport: {cfg.transport}")
     print(f"  auth:      {auth_state}")
     print(f"  audit log: {cfg.audit_log_path}")
+    print("  database:  connections are created lazily on the first tool call")
 
     try:
         uvicorn.run(
@@ -265,7 +265,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=None, help="Local listen port")
     p_serve.add_argument("--transport", choices=("streamable-http", "sse"), default=None)
     p_serve.add_argument("--no-auth", action="store_true", help="Temporarily bypass Bearer token check")
-    p_serve.add_argument("--skip-ping", action="store_true", help="Skip startup database connectivity check")
+    p_serve.add_argument(
+        "--skip-ping",
+        action="store_true",
+        help="Deprecated, no effect: the server never connects to the database at startup",
+    )
     p_serve.add_argument("--log-level", default="warning", choices=("debug", "info", "warning", "error"))
     p_serve.set_defaults(func=_cmd_serve)
 

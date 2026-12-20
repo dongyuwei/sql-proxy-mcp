@@ -417,3 +417,154 @@ def test_oracle_pool_retries_once_on_dead_connection():
     assert acquires["count"] == 2
     assert dropped["count"] == 1
     assert res.row_count == 1
+
+
+def test_oracle_pool_does_not_connect_at_init():
+    """oracledb.create_pool opens min connections eagerly, so it must be deferred
+    to the first acquire: the server can start while the database is unreachable."""
+    class FakeCursor:
+        def __init__(self):
+            self.description = [("1",)]
+            self.arraysize = 100
+
+        def execute(self, sql, binds=None):
+            pass
+
+        def fetchone(self):
+            return (1,)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class FakeConn:
+        call_timeout = 0
+
+        def cursor(self):
+            return FakeCursor()
+
+        def rollback(self):
+            pass
+
+    class FakePool:
+        def acquire(self):
+            return FakeConn()
+
+        def release(self, conn):
+            pass
+
+        def close(self, force=False):
+            pass
+
+    creds = OracleCredentials(
+        profile="mock",
+        jdbc_url="jdbc:oracle:thin:@//secret.host.local:1521/PROD",
+        username="ro_user",
+        password="UltraSecretPassword!",
+    )
+    cfg = ProfileConfig(profile="mock")
+
+    with patch("sql_proxy_mcp.oracle_pool.oracledb.create_pool", return_value=FakePool()) as create_pool:
+        pool = OracleReadOnlyPool(creds, cfg)
+        assert create_pool.call_count == 0
+
+        pool.ping()
+        assert create_pool.call_count == 1
+
+
+def test_http_server_survives_database_connection_failures(tmp_path):
+    """With lazy pools, a tool call while the DB is unreachable returns an MCP
+    error result to the client; the server process itself stays up and keeps
+    serving (retrying lazily on each subsequent tool call)."""
+    port = _free_port()
+    audit_path = tmp_path / "audit.jsonl"
+    cfg = ProfileConfig(
+        profile="testprof",
+        host="127.0.0.1",
+        port=port,
+        transport="streamable-http",
+        audit_log_path=str(audit_path),
+    )
+    audit = AuditLogger(audit_path, profile="testprof")
+    backend = OracleReadOnlyPool(
+        OracleCredentials(
+            profile="mock",
+            # Port 1: connection is refused instantly (no listener), simulating VPN down
+            jdbc_url="jdbc:oracle:thin:@//127.0.0.1:1/UNREACHABLE",
+            username="ro_user",
+            password="UltraSecretPassword!",
+        ),
+        cfg,
+    )
+    app = build_asgi_app(backend, cfg, audit, disable_auth=True)
+    uv_config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(uv_config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                if httpx.get(f"{base_url}/health", timeout=0.5).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError("Test uvicorn server did not start in time")
+
+        headers = {"Accept": "application/json, text/event-stream"}
+        init_resp = httpx.post(
+            f"{base_url}/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+            headers=headers,
+        )
+        assert init_resp.status_code == 200
+        session_id = init_resp.headers.get("mcp-session-id")
+        if session_id:
+            headers["mcp-session-id"] = session_id
+        httpx.post(
+            f"{base_url}/mcp",
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers=headers,
+        )
+
+        # Two consecutive tool calls while the database is unreachable: each
+        # returns an error result (never a process crash), and the error must
+        # not leak credentials or connection details.
+        for call_id in (2, 3):
+            resp = httpx.post(
+                f"{base_url}/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": call_id,
+                    "method": "tools/call",
+                    "params": {"name": "list_schemas", "arguments": {}},
+                },
+                headers=headers,
+            )
+            assert resp.status_code == 200
+            payload = _parse_mcp_response(resp)["result"]
+            body = json.dumps(payload)
+            assert payload.get("isError") is True
+            assert "UltraSecretPassword!" not in body
+            assert "secret.host.local" not in body
+            assert "DPY-6005" in body
+
+        # The server is still alive and healthy after the failed calls
+        assert httpx.get(f"{base_url}/health", timeout=2).status_code == 200
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        backend.close()

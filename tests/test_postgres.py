@@ -19,6 +19,9 @@ class FakeCursor:
         if sql == "SELECT id, secret_token FROM demo":
             self.description = [("id",), ("secret_token",)]
 
+    def fetchone(self):
+        return (1,)
+
     def fetchmany(self, size):
         return [(1, "tok-1"), (2, "tok-2"), (3, "tok-3")][:size]
 
@@ -45,6 +48,10 @@ class FakePool:
     def __init__(self):
         self.conn = FakeConnection()
         self.put_count = 0
+        self.open_count = 0
+
+    def open(self, **kwargs):
+        self.open_count += 1
 
     def wait(self, timeout):
         pass
@@ -96,6 +103,27 @@ def test_postgres_pool_enforces_readonly_timeout_and_rollback():
     assert result.truncated is True
     assert result.masked_columns == ["secret_token"]
     assert result.rows[0]["secret_token"] == "***REDACTED***"
+
+
+def test_postgres_pool_does_not_connect_at_init():
+    """The server must start without touching the database; connections are
+    opened lazily on the first tool call (e.g. the server can start with VPN down)."""
+    fake_pool = FakePool()
+    creds = DatabaseCredentials(
+        profile="mock",
+        jdbc_url="jdbc:postgresql://secret.host.local:5432/appdb",
+        username="ro_user",
+        password="UltraSecretPassword!",
+    )
+    cfg = ProfileConfig(database="postgres")
+
+    with patch("sql_proxy_mcp.postgres_pool.ConnectionPool", return_value=fake_pool) as pool_cls:
+        pool = PostgresReadOnlyPool(creds, cfg)
+        assert pool_cls.call_args.kwargs["open"] is False
+        assert fake_pool.open_count == 0
+
+        pool.ping()
+        assert fake_pool.open_count == 1
 
 
 def test_postgres_pool_blocks_writes_and_disallowed_schemas_before_execution():

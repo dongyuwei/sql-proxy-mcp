@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import oracledb
@@ -81,19 +82,30 @@ class OracleReadOnlyPool:
             validate_oracle_identifier(s, label="schema") for s in cfg.allowed_schemas
         )
 
-        try:
-            self._pool = oracledb.create_pool(
-                user=username,
-                password=password,
-                dsn=parsed.dsn,
-                min=cfg.pool_min,
-                max=cfg.pool_max,
-                increment=1,
-                timeout=60,
-                wait_timeout=10_000,
-            )
-        except Exception as exc:
-            raise OracleProxyError(self._clean_err(exc)) from None
+        # Pool creation is deferred to the first acquire: create_pool opens
+        # `min` connections immediately, and the server must be able to start
+        # (and stay up) while the database is unreachable.
+        self._pool = None
+        self._pool_lock = threading.Lock()
+        self._pool_params = {
+            "user": username,
+            "password": password,
+            "dsn": parsed.dsn,
+            "min": cfg.pool_min,
+            "max": cfg.pool_max,
+            "increment": 1,
+            "timeout": 60,
+            "wait_timeout": 10_000,
+        }
+
+    def _ensure_pool(self):
+        with self._pool_lock:
+            if self._pool is None:
+                try:
+                    self._pool = oracledb.create_pool(**self._pool_params)
+                except Exception as exc:
+                    raise OracleProxyError(self._clean_err(exc)) from None
+            return self._pool
 
     def __repr__(self) -> str:
         return f"OracleReadOnlyPool(profile={self._cfg.profile!r}, redacted=True)"
@@ -135,6 +147,8 @@ class OracleReadOnlyPool:
         return any(marker in text for marker in cls._DEAD_CONN_MARKERS)
 
     def _discard(self, conn: Any) -> None:
+        if self._pool is None:
+            return
         try:
             self._pool.drop(conn)
         except Exception:
@@ -149,7 +163,7 @@ class OracleReadOnlyPool:
         for attempt in range(attempts):
             conn = None
             try:
-                conn = self._pool.acquire()
+                conn = self._ensure_pool().acquire()
                 conn.call_timeout = self._cfg.query_timeout_ms
                 with conn.cursor() as cur:
                     if self._default_schema:
@@ -481,6 +495,8 @@ class OracleReadOnlyPool:
         )
 
     def close(self) -> None:
+        if self._pool is None:
+            return
         try:
             self._pool.close(force=True)
         except Exception:
